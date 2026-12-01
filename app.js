@@ -10,8 +10,26 @@ function openDB(){return new Promise((res,rej)=>{let q=indexedDB.open('kuku-mast
 function read(){return new Promise((res,rej)=>{let q=db.transaction('history').objectStore('history').getAll();q.onsuccess=()=>res(q.result.sort((a,b)=>a.at-b.at));q.onerror=()=>rej(q.error)})}
 function write(rows,replace=false){return new Promise((res,rej)=>{let t=db.transaction('history','readwrite'),s=t.objectStore('history');if(replace)s.clear();for(const r of rows)s.put(r);t.oncomplete=res;t.onerror=()=>rej(t.error);t.onabort=()=>rej(t.error||Error('中断'))})}
 function home(){session=null;main.innerHTML=`<h2>今日のトレーニング</h2><p>マスター ${Object.values(states).filter(s=>s.level===5).length} / 81 問</p><p>苦手・練習中 ${Object.values(states).filter(s=>s.level===1||s.level===2).length} 問</p><div class="actions"><button id="train">通常練習（20問）</button><button id="diag">全81問診断</button><button id="weak">苦手集中（10問）</button></div><p><small>途中で終了しても回答済みの履歴は保存されます。診断は未測定の問題から始めます。</small></p>`;$('train').onclick=()=>start('train',20);$('diag').onclick=()=>start('diag',81);$('weak').onclick=()=>start('weak',10)}
-function start(mode,total){let unseen=problems.filter(p=>!states[p.id]);let queue=mode==='diag'? [...shuffle(unseen),...shuffle(problems.filter(p=>states[p.id]))]:[];session={mode,total,n:0,correct:0,queue,retry:[],recent:[],answer:'',done:false};next()}
-function pick(){let s=session;let r=s.retry.find(x=>x.after<=s.n&&!s.recent.slice(-2).includes(x.id));if(r){s.retry.splice(s.retry.indexOf(r),1);return problems[r.id-1]}if(s.mode==='diag')return s.queue.shift();let pool=problems.filter(p=>!s.recent.slice(-2).includes(p.id));let weights=pool.map(p=>{let x=states[p.id]||blank(p.id);return x.level===0? (s.mode==='weak'?2:7):x.level<=2? (s.mode==='weak'?18:12):x.due<=Date.now()?8:1});let n=Math.random()*weights.reduce((a,b)=>a+b,0);return pool.find((p,i)=>(n-=weights[i])<0)||pool[0]}
+function start(mode,total){let unseen=problems.filter(p=>!states[p.id]);let queue=mode==='diag'? [...shuffle(unseen),...shuffle(problems.filter(p=>states[p.id]))]:[];session={mode,total,n:0,correct:0,queue,retry:[],recent:[],focus:shuffle(problems.filter(p=>states[p.id]?.level>=1&&states[p.id]?.level<=2).map(p=>p.id)),answer:'',done:false};next()}
+function pick(){
+  const s=session;
+  if(s.mode==='diag')return s.queue.shift();
+  const recent=s.recent.slice(-2), pool=problems.filter(p=>!recent.includes(p.id));
+  // Keep session-start weak items in rotation even after a fast correct answer.
+  for(const p of problems)if(states[p.id]?.level>=1&&states[p.id]?.level<=2&&!s.focus.includes(p.id))s.focus.push(p.id);
+  const r=s.retry.find(x=>x.after<=s.n&&!recent.includes(x.id));
+  if(r){s.retry.splice(s.retry.indexOf(r),1);return problems[r.id-1]}
+  const eligible=s.focus.filter(id=>!recent.includes(id)&&!s.retry.some(x=>x.id===id&&x.after>s.n));
+  // Weak mode: two focus slots per three; normal mode: one per three.
+  const focusSlot=s.mode==='weak'?s.n%3!==2:s.n%3===0;
+  if(focusSlot&&eligible.length){const id=eligible[0];s.focus.splice(s.focus.indexOf(id),1);s.focus.push(id);return problems[id-1]}
+  let other=pool.filter(p=>!s.focus.includes(p.id)&&!s.retry.some(x=>x.id===p.id&&x.after>s.n));
+  if(!other.length)other=pool.filter(p=>!s.retry.some(x=>x.id===p.id&&x.after>s.n));
+  if(!other.length)other=pool;
+  const weights=other.map(p=>{const x=states[p.id]||blank(p.id);return x.level===0?7:x.due<=Date.now()?8:1});
+  let n=Math.random()*weights.reduce((a,b)=>a+b,0);
+  return other.find((p,i)=>(n-=weights[i])<0)||other[0];
+}
 function next(){let s=session;if(!s)return;if(s.n>=s.total||s.mode==='diag'&&!s.queue.length){main.innerHTML=`<h2>トレーニング完了！</h2><p>${s.correct} / ${s.n} 問正解</p><button id="back">ホームへ</button>`;$('back').onclick=home;return} s.p=pick();s.answer='';s.first=null;s.done=false;interrupted=document.hidden;main.innerHTML=`<small>${s.n+1} / ${s.total} 問</small><div id="question">${s.p.a} × ${s.p.b}</div><div id="answer">?</div><div id="feedback" aria-live="polite"></div><div id="keys"></div><div class="actions"><button id="submit">決定</button><button id="skip">わからない</button><button id="next" hidden>次へ</button></div>`;for(let k of ['7','8','9','4','5','6','1','2','3','⌫','0','C']){let b=document.createElement('button');b.textContent=k;b.onclick=()=>key(k);$('keys').append(b)}$('submit').onclick=()=>submit(false);$('skip').onclick=()=>submit(true);$('next').onclick=next;s.start=performance.now()}
 function key(k){let s=session;if(!s||s.done||busy)return;if(k==='⌫')s.answer=s.answer.slice(0,-1);else if(k==='C')s.answer='';else if(s.answer.length<2){if(s.first===null)s.first=performance.now()-s.start;s.answer+=k}$('answer').textContent=s.answer||'?'}
 async function submit(skip){let s=session;if(!s||s.done||busy||(!skip&&!s.answer))return;busy=true;let r={key:crypto.randomUUID(),id:s.p.id,at:Date.now(),answer:skip?null:Number(s.answer),ok:!skip&&Number(s.answer)===s.p.a*s.p.b,first:s.first,total:performance.now()-s.start,valid:!interrupted&&s.first!==null,threshold};try{await write([r]);history.push(r);states=derive(history);s.n++;s.correct+=Number(r.ok);s.recent.push(r.id);if(!r.ok&&s.mode!=='diag')s.retry.push({id:r.id,after:s.n+3});s.done=true;if(session===s){$('feedback').textContent=r.ok?'正解！':'正解は '+s.p.a*s.p.b+' だよ';$('submit').hidden=true;$('skip').hidden=true;$('next').hidden=false;for(let b of $('keys').children)b.disabled=true}}catch(e){fail(e)}finally{busy=false}}
